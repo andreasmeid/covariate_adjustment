@@ -3,351 +3,561 @@ library(bslib)
 library(ggplot2)
 library(scales)
 
-# ---- Data-generating mechanism ----------------------------------------------
-make_covariates <- function(n, p1=.5, p2=.5, x3_mean=0, x3_sd=1) {
-  data.frame(X1=rbinom(n,1,p1), X2=rbinom(n,1,p2), X3=rnorm(n,x3_mean,x3_sd))
-}
-linpred <- function(x, b1, b2) b1*x$X1 + b2*x$X2
-calibrate_intercepts <- function(pC, rd, xref, b1, b2) {
-  pT <- pC + rd
-  if (!is.finite(pC) || !is.finite(pT) || pC<=0 || pC>=1 || pT<=0 || pT>=1)
-    stop('Kontrollrisiko und Kontrollrisiko + RD müssen zwischen 0 und 1 liegen.')
-  eta <- linpred(xref,b1,b2)
-  c(b0c=uniroot(function(z) mean(plogis(z+eta))-pC,c(-20,20))$root,
-    b0t=uniroot(function(z) mean(plogis(z+eta))-pT,c(-20,20))$root)
-}
-simulate_rct <- function(n,pC,rd,b1,b2,p1,p2) {
-  xr <- make_covariates(40000,p1,p2)
-  ints <- calibrate_intercepts(pC,rd,xr,b1,b2)
-  x0 <- make_covariates(n,p1,p2); x1 <- make_covariates(n,p1,p2)
-  y0 <- rbinom(n,1,plogis(ints['b0c']+linpred(x0,b1,b2)))
-  y1 <- rbinom(n,1,plogis(ints['b0t']+linpred(x1,b1,b2)))
-  dat <- rbind(transform(x0,A=0,Y=y0),transform(x1,A=1,Y=y1))
-  list(data=dat, truth=c(RD=rd,RR=(pC+rd)/pC,
-    `Marginal OR`=((pC+rd)/(1-pC-rd))/(pC/(1-pC))))
-}
-simulate_external <- function(n,pC,b1,b2,p1,p2,scenario,unobs_shift) {
-  # Historical controls differ from the RCT according to the selected scenario.
-  p2h <- if(scenario %in% c('Observed shift','Both shifts')) min(.95,max(.05,p2+.20)) else p2
-  x3m <- if(scenario %in% c('Observed shift','Both shifts')) .60 else 0
-  xh <- make_covariates(n,p1,p2h,x3m)
-  xr <- make_covariates(40000,p1,p2)
-  ints <- calibrate_intercepts(pC,0,xr,b1,b2)
-  sh <- if(scenario %in% c('Unobserved shift','Both shifts')) unobs_shift else 0
-  yh <- rbinom(n,1,plogis(ints['b0c']+sh+linpred(xh,b1,b2)))
-  transform(xh,A=0,Y=yh)
+# -----------------------------------------------------------------------------
+# 1. Structure-preserving binary DGM calibration
+# -----------------------------------------------------------------------------
+# X1 ~ Bernoulli(0.30), X2 ~ N(0,1), independent.
+# h(X) = (X1, X2, X1*X2^2)'
+# v_hom = (0.6, 0.4, 0.25); v_het = (0, -1.1, 0).
+# A common lambda scales both arm-specific score directions; separate
+# intercepts are calibrated to preserve marginal risks mu0 and mu1.
+
+V_HOM <- c(0.60, 0.40, 0.25)
+V_HET <- c(0.00, -1.10, 0.00)
+
+make_covariates <- function(n, p_x1 = 0.30, mean_x2 = 0, sd_x2 = 1) {
+  x1 <- rbinom(n, 1, p_x1)
+  x2 <- rnorm(n, mean_x2, sd_x2)
+  data.frame(X1 = x1, X2 = x2, X12sq = x1 * x2^2)
 }
 
-# ---- Effect measures and g-computation --------------------------------------
-effect_from_risks <- function(r1,r0,scale) {
-  if(scale=='RD') return(r1-r0)
-  if(scale=='RR') return(r1/r0)
-  (r1/(1-r1))/(r0/(1-r0))
+feature_matrix <- function(dat) {
+  cbind(X1 = dat$X1, X2 = dat$X2, X1X2sq = dat$X1 * dat$X2^2)
 }
-fit_logit <- function(dat,form) tryCatch(suppressWarnings(glm(form,data=dat,family=binomial())),error=function(e) NULL)
-std_risks <- function(fit,dat) {
-  d0<-dat; d1<-dat; d0$A<-0; d1$A<-1
-  c(r0=mean(predict(fit,newdata=d0,type='response')),
-    r1=mean(predict(fit,newdata=d1,type='response')))
+
+calibrate_alpha <- function(eta, lambda, mu) {
+  uniroot(function(a) mean(plogis(a + lambda * eta)) - mu,
+          interval = c(-100, 100), tol = 1e-9)$root
 }
-gcomp_delta <- function(fit,dat,scale) {
-  if(is.null(fit)) return(NULL)
-  b<-coef(fit); V<-tryCatch(vcov(fit),error=function(e) NULL)
-  if(is.null(V)||any(!is.finite(V))) return(NULL)
-  d0<-dat; d1<-dat; d0$A<-0; d1$A<-1
-  tt<-delete.response(terms(fit)); m0<-model.matrix(tt,d0); m1<-model.matrix(tt,d1)
-  q0<-plogis(as.vector(m0%*%b)); q1<-plogis(as.vector(m1%*%b))
-  r0<-mean(q0); r1<-mean(q1)
-  g0<-colMeans(m0*as.vector(q0*(1-q0))); g1<-colMeans(m1*as.vector(q1*(1-q1)))
-  if(scale=='RD') {est<-r1-r0; gr<-g1-g0}
-  else if(scale=='RR') {est<-r1/r0; gr<-g1/r0-r1*g0/r0^2}
-  else {est<-effect_from_risks(r1,r0,scale); gr<-est*(g1/(r1*(1-r1))-g0/(r0*(1-r0)))}
-  vv<-as.numeric(t(gr)%*%V%*%gr)
-  if(!is.finite(vv)||vv<=0) return(NULL)
-  c(est=est,se=sqrt(vv))
+
+relative_mps <- function(eta, lambda, mu) {
+  a <- calibrate_alpha(eta, lambda, mu)
+  pp <- plogis(a + lambda * eta)
+  mean((pp - mu)^2) / (mu * (1 - mu))
 }
-gcomp_boot <- function(dat,scale,B,form=Y~A+score) {
-  z<-rep(NA_real_,B)
-  for(j in seq_len(B)) {
-    dd<-do.call(rbind,lapply(split(dat,dat$A),function(x)x[sample.int(nrow(x),nrow(x),TRUE),,drop=FALSE]))
-    ff<-fit_logit(dd,form)
-    if(!is.null(ff)) {rr<-std_risks(ff,dd); z[j]<-effect_from_risks(rr['r1'],rr['r0'],scale)}
+
+calibrate_dgm <- function(mu0, mu1, target_mps, xref) {
+  H <- feature_matrix(xref)
+  eta0 <- as.vector(H %*% V_HOM)
+  eta1 <- as.vector(H %*% (V_HOM + V_HET))
+  # With the continuous X2 score, the limiting relative MPS is 1.
+  max_mps <- 1
+  target <- min(target_mps, max_mps * 0.995)
+  if (target <= 1e-10) lambda <- 0 else {
+    upper <- 1
+    while (relative_mps(eta0, upper, mu0) < target && upper < 100) upper <- upper * 2
+    lambda <- uniroot(function(z) relative_mps(eta0, z, mu0) - target,
+                      interval = c(0, upper), tol = 1e-7)$root
   }
-  z<-z[is.finite(z)]
-  if(length(z)<max(20,.6*B)) return(NULL)
-  c(se=sd(z),lower=unname(quantile(z,.025)),upper=unname(quantile(z,.975)))
+  a0 <- calibrate_alpha(eta0, lambda, mu0)
+  a1 <- calibrate_alpha(eta1, lambda, mu1)
+  list(lambda = lambda, alpha0 = a0, alpha1 = a1,
+       mps0 = relative_mps(eta0, lambda, mu0),
+       mps1 = relative_mps(eta1, lambda, mu1),
+       max_mps0 = max_mps)
 }
 
-# Fit the external prognostic model in historical controls only. Predict in RCT.
-add_external_score <- function(rct,hist) {
-  fh<-fit_logit(hist,Y~X1+X2+X3)
-  if(is.null(fh)) return(NULL)
-  rct$score<-as.numeric(predict(fh,newdata=rct,type='response'))
-  hist$score<-as.numeric(predict(fh,newdata=hist,type='response'))
-  list(rct=rct,hist=hist,fit=fh)
+make_dgm_parameters <- function(mu0, mu1, target_mps, seed_ref = 991) {
+  set.seed(seed_ref)
+  xref <- make_covariates(50000, 0.30, 0, 1)
+  calibrate_dgm(mu0, mu1, target_mps, xref)
 }
 
-# Propensity-score weights: historical controls weighted to resemble current RCT controls.
-ps_weight_history <- function(rct,hist,cap=10) {
-  cc<-rct[rct$A==0,c('X1','X2','X3')]; hh<-hist[,c('X1','X2','X3')]
-  dd<-rbind(transform(cc,source=0),transform(hh,source=1))
-  fp<-fit_logit(dd,source~X1+X2+X3)
-  if(is.null(fp)) return(rep(1,nrow(hist)))
-  ps<-pmin(.99,pmax(.01,predict(fp,newdata=hist,type='response')))
-  # Density ratio f(RCT control)/f(historical) is inverse source odds.
-  odds<-(1-ps)/ps
-  w<-odds/mean(odds)
-  pmin(cap,pmax(0,w))
+simulate_rct <- function(n, mu0, mu1, pars) {
+  x0 <- make_covariates(n)
+  x1 <- make_covariates(n)
+  h0 <- feature_matrix(x0); h1 <- feature_matrix(x1)
+  p0 <- plogis(pars$alpha0 + pars$lambda * as.vector(h0 %*% V_HOM))
+  p1 <- plogis(pars$alpha1 + pars$lambda * as.vector(h1 %*% (V_HOM + V_HET)))
+  d0 <- transform(x0, A = 0, Y = rbinom(n, 1, p0))
+  d1 <- transform(x1, A = 1, Y = rbinom(n, 1, p1))
+  list(data = rbind(d0, d1), truth = c(RD = mu1 - mu0, RR = mu1 / mu0,
+       `Marginal OR` = (mu1 / (1 - mu1)) / (mu0 / (1 - mu0))))
 }
 
-# Fractional weighted counts; Kish ESS is reported as a diagnostic.
-weighted_history_counts <- function(hist,w) {
-  ess<-sum(w)^2/sum(w^2)
-  # Rescale weights to their Kish ESS, so pseudo-count contribution is interpretable.
-  ws<-w*(ess/sum(w))
-  c(y=sum(ws*hist$Y),n=sum(ws),ess=ess)
-}
-post_prob_superiority <- function(yT,nT,yC,nC) {
-  aT<-1+yT; bT<-1+nT-yT; aC<-1+yC; bC<-1+nC-yC
-  tryCatch(integrate(function(x) dbeta(x,aT,bT)*pbeta(x,aC,bC),0,1,
-                     subdivisions=100,rel.tol=1e-5)$value,error=function(e) NA_real_)
+simulate_external <- function(n, pars, mu0, scenario,
+                              x1_shift = 0.20, x2_mean_shift = 0.50,
+                              unobs_shift = 0.50) {
+  observed <- scenario %in% c("Observed shift", "Both shifts")
+  unobserved <- scenario %in% c("Unobserved shift", "Both shifts")
+  p_hist <- min(0.95, max(0.05, 0.30 + if (observed) x1_shift else 0))
+  m_hist <- if (observed) x2_mean_shift else 0
+  hh <- make_covariates(n, p_hist, m_hist, 1)
+  H <- feature_matrix(hh)
+  shift <- if (unobserved) unobs_shift else 0
+  ph <- plogis(pars$alpha0 + shift + pars$lambda * as.vector(H %*% V_HOM))
+  transform(hh, A = 0, Y = rbinom(n, 1, ph))
 }
 
-# ---- Analysis of one simulated RCT ------------------------------------------
-analyse_trial <- function(rct,hist,scale,var_method,bootB,alpha,borrow,cap=10) {
-  out<-list()
-  # Unadjusted arm contrast
-  yT<-sum(rct$Y[rct$A==1]); nT<-sum(rct$A==1)
-  yC<-sum(rct$Y[rct$A==0]); nC<-sum(rct$A==0)
-  rT<-yT/nT; rC<-yC/nC; eu<-effect_from_risks(rT,rC,scale)
-  vT<-rT*(1-rT)/nT; vC<-rC*(1-rC)/nC
-  seu<-if(scale=='RD') sqrt(vT+vC) else if(scale=='RR') abs(eu)*sqrt(vT/max(rT^2,1e-8)+vC/max(rC^2,1e-8)) else abs(eu)*sqrt(vT/max(rT^2*(1-rT)^2,1e-8)+vC/max(rC^2*(1-rC)^2,1e-8))
-  out[['Unadjusted']]<-c(est=eu,se=seu)
+# -----------------------------------------------------------------------------
+# 2. Effect measures and g-computation
+# -----------------------------------------------------------------------------
+effect_from_risks <- function(r1, r0, scale) {
+  if (scale == "RD") return(r1 - r0)
+  if (scale == "RR") return(r1 / r0)
+  (r1 / (1 - r1)) / (r0 / (1 - r0))
+}
 
-  # Internal covariate adjustment and externally trained Super-Covariate.
-  fi<-fit_logit(rct,Y~A+X1+X2+X3)
-  if(!is.null(fi)) {
-    ri<-std_risks(fi,rct); ei<-effect_from_risks(ri['r1'],ri['r0'],scale)
-    vi<-gcomp_delta(fi,rct,scale)
-    if(var_method=='Model-based delta (CPATE)' && !is.null(vi)) out[['Internal g-computation']]<-vi
-    if(var_method=='Stratified bootstrap (MTE)') {
-      # For a generic internal model bootstrap, use a score column equal to linear predictor.
-      tmp<-rct
-      # Refit the full baseline-adjusted model in each stratified bootstrap sample.
-      fb<-gcomp_boot(tmp,scale,bootB,form=Y~A+X1+X2+X3)
-      if(!is.null(fb)) out[['Internal g-computation']]<-c(est=ei,se=as.numeric(fb['se']))
+fit_logit <- function(dat, formula) {
+  tryCatch(suppressWarnings(glm(formula, data = dat, family = binomial())),
+           error = function(e) NULL)
+}
+
+std_risks <- function(fit, dat) {
+  d0 <- dat; d1 <- dat; d0$A <- 0; d1$A <- 1
+  c(r0 = mean(predict(fit, newdata = d0, type = "response")),
+    r1 = mean(predict(fit, newdata = d1, type = "response")))
+}
+
+gcomp_delta <- function(fit, dat, scale) {
+  if (is.null(fit)) return(NULL)
+  b <- coef(fit); V <- tryCatch(vcov(fit), error = function(e) NULL)
+  if (is.null(V) || any(!is.finite(V))) return(NULL)
+  d0 <- dat; d1 <- dat; d0$A <- 0; d1$A <- 1
+  tt <- delete.response(terms(fit))
+  m0 <- model.matrix(tt, d0); m1 <- model.matrix(tt, d1)
+  q0 <- plogis(as.vector(m0 %*% b)); q1 <- plogis(as.vector(m1 %*% b))
+  r0 <- mean(q0); r1 <- mean(q1)
+  g0 <- colMeans(m0 * as.vector(q0 * (1 - q0)))
+  g1 <- colMeans(m1 * as.vector(q1 * (1 - q1)))
+  if (scale == "RD") { est <- r1 - r0; gr <- g1 - g0 }
+  else if (scale == "RR") { est <- r1 / r0; gr <- g1 / r0 - r1 * g0 / r0^2 }
+  else { est <- effect_from_risks(r1, r0, scale)
+         gr <- est * (g1 / (r1 * (1-r1)) - g0 / (r0 * (1-r0))) }
+  vv <- as.numeric(t(gr) %*% V %*% gr)
+  if (!is.finite(vv) || vv <= 0) return(NULL)
+  c(est = est, se = sqrt(vv))
+}
+
+gcomp_boot <- function(dat, scale, B, formula) {
+  vals <- rep(NA_real_, B)
+  for (j in seq_len(B)) {
+    dd <- do.call(rbind, lapply(split(dat, dat$A), function(z)
+      z[sample.int(nrow(z), nrow(z), replace = TRUE), , drop = FALSE]))
+    ff <- fit_logit(dd, formula)
+    if (!is.null(ff)) {
+      rr <- std_risks(ff, dd)
+      vals[j] <- effect_from_risks(rr["r1"], rr["r0"], scale)
     }
   }
-  sc<-add_external_score(rct,hist)
-  if(!is.null(sc)) {
-    fe<-fit_logit(sc$rct,Y~A+score)
-    if(!is.null(fe)) {
-      re<-std_risks(fe,sc$rct); ee<-effect_from_risks(re['r1'],re['r0'],scale)
-      ve<-gcomp_delta(fe,sc$rct,scale)
-      if(var_method=='Model-based delta (CPATE)' && !is.null(ve)) out[['External Super-Covariate']]<-ve
-      if(var_method=='Stratified bootstrap (MTE)') {
-        fb<-gcomp_boot(sc$rct,scale,bootB)
-        if(!is.null(fb)) out[['External Super-Covariate']]<-c(est=ee,se=as.numeric(fb['se']))
+  vals <- vals[is.finite(vals)]
+  if (length(vals) < max(20, 0.6 * B)) return(NULL)
+  c(se = sd(vals))
+}
+
+# External prognostic score: trained only in historical controls.
+add_external_score <- function(rct, hist) {
+  fh <- fit_logit(hist, Y ~ X1 + X2 + I(X1 * X2^2))
+  if (is.null(fh)) return(NULL)
+  rct$score <- as.numeric(predict(fh, newdata = rct, type = "response"))
+  list(rct = rct, fit = fh)
+}
+
+# Density-ratio weighting: reweight historical controls toward RCT controls.
+ps_weight_history <- function(rct, hist, cap = 10) {
+  cc <- rct[rct$A == 0, c("X1", "X2")]
+  hh <- hist[, c("X1", "X2")]
+  dd <- rbind(transform(cc, source = 0), transform(hh, source = 1))
+  fp <- fit_logit(dd, source ~ X1 + X2)
+  if (is.null(fp)) return(rep(1, nrow(hist)))
+  ps <- pmin(0.99, pmax(0.01, predict(fp, newdata = hist, type = "response")))
+  odds <- (1 - ps) / ps
+  w <- odds / mean(odds)
+  pmin(cap, pmax(0, w))
+}
+
+weighted_history_counts <- function(hist, w) {
+  ess <- sum(w)^2 / sum(w^2)
+  ws <- w * (ess / sum(w))
+  c(y = sum(ws * hist$Y), n = sum(ws), ess = ess)
+}
+
+post_prob_superiority <- function(yT, nT, yC, nC) {
+  aT <- 1 + yT; bT <- 1 + nT - yT
+  aC <- 1 + yC; bC <- 1 + nC - yC
+  tryCatch(integrate(function(x) dbeta(x, aT, bT) * pbeta(x, aC, bC),
+                     0, 1, subdivisions = 80, rel.tol = 2e-5)$value,
+           error = function(e) NA_real_)
+}
+
+# -----------------------------------------------------------------------------
+# 3. Analysis of one trial
+# -----------------------------------------------------------------------------
+analyse_trial <- function(rct, hist, scale, variance_method, bootB, alpha,
+                          borrow, cap, do_internal, do_external, do_bayes) {
+  out <- list()
+  yT <- sum(rct$Y[rct$A == 1]); nT <- sum(rct$A == 1)
+  yC <- sum(rct$Y[rct$A == 0]); nC <- sum(rct$A == 0)
+  rT <- yT / nT; rC <- yC / nC
+  eu <- effect_from_risks(rT, rC, scale)
+  vT <- rT * (1-rT) / nT; vC <- rC * (1-rC) / nC
+  seu <- if (scale == "RD") sqrt(vT + vC) else if (scale == "RR")
+    abs(eu) * sqrt(vT / max(rT^2, 1e-8) + vC / max(rC^2, 1e-8)) else
+    abs(eu) * sqrt(vT / max(rT^2*(1-rT)^2, 1e-8) + vC / max(rC^2*(1-rC)^2, 1e-8))
+  out[["Unadjusted"]] <- c(est = eu, se = seu)
+
+  # Correctly specified internal working model includes treatment interactions.
+  if (do_internal) {
+    fi <- fit_logit(rct, Y ~ A * (X1 + X2 + I(X1 * X2^2)))
+    if (!is.null(fi)) {
+      ei <- effect_from_risks((rr <- std_risks(fi, rct))["r1"], rr["r0"], scale)
+      if (variance_method == "Model-based delta (CPATE)") {
+        vi <- gcomp_delta(fi, rct, scale)
+        if (!is.null(vi)) out[["Internal g-computation"]] <- vi
+      } else {
+        fb <- gcomp_boot(rct, scale, bootB, Y ~ A * (X1 + X2 + I(X1 * X2^2)))
+        if (!is.null(fb)) out[["Internal g-computation"]] <- c(est = ei, se = fb["se"])
       }
     }
   }
-  # PS-weighted fixed power-prior (FPP) Bayesian borrowing.
-  w<-ps_weight_history(rct,hist,cap)
-  hc<-weighted_history_counts(hist,w)
-  yH<-hc['y']; nH<-hc['n']
-  p0<-post_prob_superiority(yT,nT,yC,nC)
-  p1<-post_prob_superiority(yT,nT,yC+borrow*yH,nC+borrow*nH)
-  out[['Bayesian: no borrowing']]<-c(prob=max(p0,1-p0),ess=0)
-  out[['Bayesian: PS-weighted FPP']]<-c(prob=max(p1,1-p1),ess=hc['ess'])
-  list(estimates=out,ps_ess=as.numeric(hc['ess']),p_fpp=max(p1,1-p1),p_noborrow=max(p0,1-p0))
-}
 
-# Calibrate posterior-superiority cut-off under H0 using independent simulations.
-calibrate_cutoff <- function(n,nsim,pC,b1,b2,p1,p2,scenario,unobs,borrow,cap,alpha,seed) {
-  set.seed(seed+100000+n)
-  pp<-rep(NA_real_,nsim)
-  for(i in seq_len(nsim)) {
-    rr<-simulate_rct(n,pC,0,b1,b2,p1,p2)$data
-    hh<-simulate_external(max(2*n,100),pC,b1,b2,p1,p2,scenario,unobs)
-    aa<-analyse_trial(rr,hh,'RD','Model-based delta (CPATE)',0,.05,borrow,cap)
-    pp[i]<-aa$p_fpp
-  }
-  pp<-pp[is.finite(pp)]
-  if(length(pp)<max(30,.5*nsim)) return(1)
-  as.numeric(quantile(pp,1-alpha,names=FALSE,type=8))
-}
-
-# Find the minimum discount required to cross the calibrated efficacy threshold,
-# and the largest discount retaining the decision. This is an FPP analogue,
-# not a Robust-MAP/tipmap implementation.
-fpp_tipping <- function(rct,hist,cutoff,cap,grid=seq(0,1,.05)) {
-  yT<-sum(rct$Y[rct$A==1]); nT<-sum(rct$A==1)
-  yC<-sum(rct$Y[rct$A==0]); nC<-sum(rct$A==0)
-  w<-ps_weight_history(rct,hist,cap); hc<-weighted_history_counts(hist,w)
-  pr0<-vapply(grid,function(a)post_prob_superiority(yT,nT,yC+a*hc['y'],nC+a*hc['n']),numeric(1))
-  pr<-pmax(pr0,1-pr0)
-  hit<-which(pr>cutoff)
-  c(min_discount=if(length(hit)) min(grid[hit]) else NA_real_,
-    max_discount=if(length(hit)) max(grid[hit]) else NA_real_)
-}
-
-# ---- Simulation engine -------------------------------------------------------
-run_simulation <- function(ns,nsim,ncal,pC,rd,b1,b2,p1,p2,scale,var_method,bootB,
-                           alpha,borrow,scenario,cal_scenario,unobs,cap,seed) {
-  set.seed(seed)
-  raw_list<-list(); tip_list<-list(); cal_list<-list(); k<-1
-  for(n in ns) {
-    cutoff<-calibrate_cutoff(n,ncal,pC,b1,b2,p1,p2,cal_scenario,unobs,borrow,cap,alpha,seed)
-    cutoff_nb<-calibrate_cutoff(n,ncal,pC,b1,b2,p1,p2,cal_scenario,unobs,0,cap,alpha,seed+7919)
-    cal_list[[as.character(n)]]<-c(FPP=cutoff,NoBorrow=cutoff_nb)
-    for(i in seq_len(nsim)) {
-      rr<-simulate_rct(n,pC,rd,b1,b2,p1,p2)
-      hh<-simulate_external(max(2*n,100),pC,b1,b2,p1,p2,scenario,unobs)
-      aa<-analyse_trial(rr$data,hh,scale,var_method,bootB,alpha,borrow,cap)
-      truth<-rr$truth[scale]
-      for(m in names(aa$estimates)) {
-        z<-aa$estimates[[m]]
-        if(m %in% c('Bayesian: no borrowing','Bayesian: PS-weighted FPP')) {
-          decision_cutoff<-if(m=='Bayesian: no borrowing') cutoff_nb else cutoff
-          reject<-is.finite(z['prob']) && z['prob']>decision_cutoff
-          est<-if(m=='Bayesian: no borrowing') NA_real_ else NA_real_
-          se<-NA_real_
+  if (do_external) {
+    sc <- add_external_score(rct, hist)
+    if (!is.null(sc)) {
+      fe <- fit_logit(sc$rct, Y ~ A * score)
+      if (!is.null(fe)) {
+        re <- std_risks(fe, sc$rct)
+        ee <- effect_from_risks(re["r1"], re["r0"], scale)
+        if (variance_method == "Model-based delta (CPATE)") {
+          ve <- gcomp_delta(fe, sc$rct, scale)
+          if (!is.null(ve)) out[["External Super-Covariate"]] <- ve
         } else {
-          est<-as.numeric(z['est']); se<-as.numeric(z['se'])
-          null_effect<-if(scale=='RD') 0 else 1
-          crit<-if(is.finite(se)&&se>0) abs((est-null_effect)/se)>qnorm(1-alpha/2) else NA
-          reject<-isTRUE(crit)
+          # Bootstrap RCT participants; the external score model is held fixed.
+          fb <- gcomp_boot(sc$rct, scale, bootB, Y ~ A * score)
+          if (!is.null(fb)) out[["External Super-Covariate"]] <- c(est = ee, se = fb["se"])
         }
-        raw_list[[k]]<-data.frame(n=n,sim=i,method=m,estimate=est,se=se,
-          reject=as.numeric(reject),truth=as.numeric(truth),ps_ess=aa$ps_ess,
-          posterior_prob=if(m %in% c('Bayesian: no borrowing','Bayesian: PS-weighted FPP')) as.numeric(z['prob']) else NA_real_)
-        k<-k+1
       }
-      tp<-fpp_tipping(rr$data,hh,cutoff,cap)
-      tip_list[[length(tip_list)+1]]<-data.frame(n=n,sim=i,
-        efficacy_min_discount=tp['min_discount'],decision_max_discount=tp['max_discount'])
     }
   }
-  raw<-do.call(rbind,raw_list); tips<-do.call(rbind,tip_list)
-  # Paired, replicate-level precision metrics versus the unadjusted estimator.
-  ref<-raw[raw$method=='Unadjusted',c('n','sim','se')]; names(ref)[3]<-'se_ref'
-  raw<-merge(raw,ref,by=c('n','sim'),all.x=TRUE)
-  raw$ESSI<-ifelse(is.finite(raw$se)&raw$se>0&raw$se_ref>0,(raw$se_ref^2/raw$se^2)-1,NA_real_)
-  raw$Delta_CI<-ifelse(is.finite(raw$se)&raw$se>0&raw$se_ref>0,1-raw$se/raw$se_ref,NA_real_)
-  safe_mean<-function(x)if(any(is.finite(x)))mean(x,na.rm=TRUE) else NA_real_
-  summ<-do.call(rbind,lapply(split(raw,list(raw$n,raw$method),drop=TRUE),function(d){
-    ee<-d$estimate[is.finite(d$estimate)]; tr<-unique(d$truth)[1]
-    data.frame(n=d$n[1],method=d$method[1],rejection=mean(d$reject,na.rm=TRUE),
-      bias=if(length(ee))mean(ee)-tr else NA_real_,rmse=if(length(ee))sqrt(mean((ee-tr)^2)) else NA_real_,
-      ESSI=safe_mean(d$ESSI),Delta_CI=safe_mean(d$Delta_CI),
-      mean_se=safe_mean(d$se),mean_ps_ess=safe_mean(d$ps_ess),
-      mcse=sqrt(mean(d$reject,na.rm=TRUE)*(1-mean(d$reject,na.rm=TRUE))/sum(!is.na(d$reject))))
-  }))
-  ts<-aggregate(cbind(efficacy_min_discount,decision_max_discount)~n,tips,
-                function(x)if(all(is.na(x)))NA_real_ else mean(x,na.rm=TRUE))
-  summ<-merge(summ,ts,by='n',all.x=TRUE)
-  summ$calibrated_cutoff<-vapply(summ$n,function(nn)unname(cal_list[[as.character(nn)]]['FPP']),numeric(1))
-  summ$calibrated_cutoff_no_borrow<-vapply(summ$n,function(nn)unname(cal_list[[as.character(nn)]]['NoBorrow']),numeric(1))
-  list(raw=raw,summary=summ,tipping=tips,calibration=cal_list)
+
+  ps_ess <- NA_real_; p_fpp <- p_nb <- NA_real_
+  if (do_bayes) {
+    w <- ps_weight_history(rct, hist, cap)
+    hc <- weighted_history_counts(hist, w)
+    ps_ess <- as.numeric(hc["ess"])
+    p0 <- post_prob_superiority(yT, nT, yC, nC)
+    p1 <- post_prob_superiority(yT, nT, yC + borrow * hc["y"], nC + borrow * hc["n"])
+    p_nb <- max(p0, 1-p0); p_fpp <- max(p1, 1-p1)
+    out[["Bayesian: no borrowing"]] <- c(prob = p_nb, ess = 0)
+    out[["Bayesian: PS-weighted FPP"]] <- c(prob = p_fpp, ess = ps_ess)
+  }
+  list(estimates = out, ps_ess = ps_ess, p_fpp = p_fpp, p_noborrow = p_nb)
 }
 
-# ---- UI ----------------------------------------------------------------------
-ui<-page_sidebar(
-  title='Binary endpoints | Covariate adjustment and external borrowing – v7',
-  sidebar=sidebar(width=390,
+# Efficient H0 calibration: one simulation loop produces both FPP and no-borrow
+# posterior-evidence distributions; no frequentist g-computation is fitted.
+calibrate_cutoffs <- function(n, ncal, mu0, pars, scenario, x1_shift,
+                              x2_mean_shift, unobs_shift, borrow, cap,
+                              alpha, seed) {
+  set.seed(seed + 100003L + n)
+  p_fpp <- p_nb <- rep(NA_real_, ncal)
+  for (i in seq_len(ncal)) {
+    rr <- simulate_rct(n, mu0, mu0, pars)$data
+    hh <- simulate_external(max(2*n, 100), pars, mu0, scenario,
+                            x1_shift, x2_mean_shift, unobs_shift)
+    yT <- sum(rr$Y[rr$A == 1]); nT <- sum(rr$A == 1)
+    yC <- sum(rr$Y[rr$A == 0]); nC <- sum(rr$A == 0)
+    p0 <- post_prob_superiority(yT, nT, yC, nC)
+    p_nb[i] <- max(p0, 1-p0)
+    w <- ps_weight_history(rr, hh, cap)
+    hc <- weighted_history_counts(hh, w)
+    p1 <- post_prob_superiority(yT, nT, yC + borrow*hc["y"], nC + borrow*hc["n"])
+    p_fpp[i] <- max(p1, 1-p1)
+  }
+  q <- function(z) {
+    z <- z[is.finite(z)]
+    if (length(z) < max(30, 0.5*ncal)) return(1)
+    as.numeric(quantile(z, 1-alpha, names = FALSE, type = 8))
+  }
+  c(FPP = q(p_fpp), NoBorrow = q(p_nb))
+}
+
+fpp_tipping <- function(rct, hist, cutoff, cap, grid = seq(0, 1, 0.1)) {
+  yT <- sum(rct$Y[rct$A == 1]); nT <- sum(rct$A == 1)
+  yC <- sum(rct$Y[rct$A == 0]); nC <- sum(rct$A == 0)
+  w <- ps_weight_history(rct, hist, cap)
+  hc <- weighted_history_counts(hist, w)
+  pr <- vapply(grid, function(a) {
+    p <- post_prob_superiority(yT, nT, yC + a*hc["y"], nC + a*hc["n"])
+    max(p, 1-p)
+  }, numeric(1))
+  hit <- which(pr > cutoff)
+  c(min_discount = if (length(hit)) min(grid[hit]) else NA_real_,
+    max_discount = if (length(hit)) max(grid[hit]) else NA_real_)
+}
+
+# -----------------------------------------------------------------------------
+# 4. Simulation engine
+# -----------------------------------------------------------------------------
+run_simulation <- function(ns, nsim, ncal, mu0, mu1, target_mps, scale,
+                           variance_method, bootB, alpha, borrow, scenario,
+                           cal_scenario, x1_shift, x2_mean_shift, unobs_shift,
+                           cap, do_internal, do_external, do_bayes,
+                           do_tipping, seed) {
+  pars <- make_dgm_parameters(mu0, mu1, target_mps, seed + 17)
+  set.seed(seed)
+  raw_list <- list(); tip_list <- list(); cal_list <- list(); k <- 1
+  for (n in ns) {
+    if (do_bayes) {
+      cal_use <- if (cal_scenario == "current") scenario else "Compatible"
+      cal_list[[as.character(n)]] <- calibrate_cutoffs(n, ncal, mu0, pars,
+        cal_use, x1_shift, x2_mean_shift, unobs_shift, borrow, cap, alpha, seed)
+    }
+    for (i in seq_len(nsim)) {
+      rr <- simulate_rct(n, mu0, mu1, pars)
+      hh <- if (do_external || do_bayes) simulate_external(max(2*n, 100), pars, mu0, scenario,
+                              x1_shift, x2_mean_shift, unobs_shift) else NULL
+      aa <- analyse_trial(rr$data, hh, scale, variance_method, bootB, alpha,
+                          borrow, cap, do_internal, do_external, do_bayes)
+      truth <- as.numeric(rr$truth[scale])
+      for (m in names(aa$estimates)) {
+        z <- aa$estimates[[m]]
+        is_bayes <- m %in% c("Bayesian: no borrowing", "Bayesian: PS-weighted FPP")
+        if (is_bayes) {
+          cut <- if (m == "Bayesian: no borrowing") cal_list[[as.character(n)]]["NoBorrow"] else cal_list[[as.character(n)]]["FPP"]
+          reject <- is.finite(z["prob"]) && z["prob"] > cut
+          est <- se <- NA_real_
+        } else {
+          est <- as.numeric(z["est"]); se <- as.numeric(z["se"])
+          null <- if (scale == "RD") 0 else 1
+          reject <- is.finite(est) && is.finite(se) && se > 0 &&
+            abs((est-null)/se) > qnorm(1-alpha/2)
+        }
+        raw_list[[k]] <- data.frame(n=n, sim=i, method=m, estimate=est, se=se,
+          reject=as.numeric(reject), truth=truth, ps_ess=aa$ps_ess)
+        k <- k + 1
+      }
+      if (do_tipping && do_bayes) {
+        tp <- fpp_tipping(rr$data, hh, cal_list[[as.character(n)]]["FPP"], cap)
+        tip_list[[length(tip_list)+1]] <- data.frame(n=n, sim=i,
+          min_discount=tp["min_discount"], max_discount=tp["max_discount"])
+      }
+    }
+  }
+  raw <- do.call(rbind, raw_list)
+  ref <- raw[raw$method == "Unadjusted", c("n", "sim", "se")]
+  names(ref)[3] <- "se_ref"
+  raw <- merge(raw, ref, by=c("n", "sim"), all.x=TRUE)
+  raw$ESSI <- ifelse(is.finite(raw$se) & raw$se > 0 & raw$se_ref > 0,
+                     raw$se_ref^2/raw$se^2 - 1, NA_real_)
+  raw$Delta_CI <- ifelse(is.finite(raw$se) & raw$se > 0 & raw$se_ref > 0,
+                         1 - raw$se/raw$se_ref, NA_real_)
+  safe_mean <- function(x) if (any(is.finite(x))) mean(x, na.rm=TRUE) else NA_real_
+  summ <- do.call(rbind, lapply(split(raw, list(raw$n, raw$method), drop=TRUE), function(d) {
+    ee <- d$estimate[is.finite(d$estimate)]; tr <- unique(d$truth)[1]
+    data.frame(n=d$n[1], method=d$method[1], rejection=safe_mean(d$reject),
+      bias=if(length(ee)) mean(ee)-tr else NA_real_,
+      rmse=if(length(ee)) sqrt(mean((ee-tr)^2)) else NA_real_,
+      ESSI=safe_mean(d$ESSI), Delta_CI=safe_mean(d$Delta_CI),
+      mean_se=safe_mean(d$se), mean_ps_ess=safe_mean(d$ps_ess),
+      mcse=sqrt(safe_mean(d$reject)*(1-safe_mean(d$reject))/sum(!is.na(d$reject))))
+  }))
+  tips <- if (length(tip_list)) do.call(rbind, tip_list) else NULL
+  if (!is.null(tips)) {
+    tip_summary <- aggregate(cbind(min_discount, max_discount) ~ n, tips,
+      function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm=TRUE))
+  } else tip_summary <- NULL
+  list(raw=raw, summary=summ, tipping=tips, tipping_summary=tip_summary,
+       calibration=cal_list, dgm=pars)
+}
+
+# -----------------------------------------------------------------------------
+# 5. User interface
+# -----------------------------------------------------------------------------
+ui <- page_sidebar(
+  title = "Binary endpoints | Covariate adjustment and external borrowing – v8",
+  sidebar = sidebar(
+    width = 390,
     accordion(
-      accordion_panel('1. Data-generating mechanism',
-        numericInput('pC','Marginal control response rate',.20,.02,.90,.01),
-        numericInput('rd','Marginal risk difference',.15,-.80,.80,.01),
-        selectInput('prognosis','Prognostic strength (X1 and X2)',c('None: OR 1.0'='1','Moderate: OR 1.5'='1.5','Strong: OR 3.0'='3'),selected='1.5'),
-        numericInput('pX1','RCT prevalence X1',.50,.05,.95,.05),
-        numericInput('pX2','RCT prevalence X2',.50,.05,.95,.05),
-        helpText('X1/X2 are binary prognostic covariates. X3 is continuous and non-prognostic; it is included to create an observed covariate shift.')
+      accordion_panel("1. Data-generating mechanism",
+        numericInput("mu0", "Marginal control response rate (μ0)", 0.55, 0.02, 0.98, 0.01),
+        numericInput("mu1", "Marginal treatment response rate (μ1)", 0.15, 0.02, 0.98, 0.01),
+        sliderInput("mps", "Target relative MPS in control arm", 0, 0.80, 0.20, 0.01),
+        helpText("Schnürch et al. illustrative DGM: X1 ~ Bernoulli(0.30), X2 ~ N(0,1), h(X) = (X1, X2, X1·X2²), v_hom = (0.6, 0.4, 0.25), v_het = (0, −1.1, 0). Lambda and arm-specific intercepts are calibrated to preserve μ0 and μ1."),
+        uiOutput("dgm_info")
       ),
-      accordion_panel('2. External controls and borrowing',
-        selectInput('scenario','Historical-control scenario',c('Compatible','Observed shift','Unobserved shift','Both shifts')),
-        selectInput('cal_scenario','H0 calibration reference',c('Compatible external controls (reference)'='Compatible','Current selected shift scenario (oracle)'='current')),
-        sliderInput('unobs','Unobserved historical logit shift',-1.5,1.5,.5,.05),
-        sliderInput('borrow','FPP discount a',0,1,.5,.05),
-        sliderInput('cap','Maximum PS weight',2,20,10,1),
-        helpText('Historical X2 prevalence is shifted and X3 mean is shifted in observed-shift scenarios. Unobserved shift acts directly on the historical outcome logit.')
+      accordion_panel("2. External controls and borrowing",
+        selectInput("scenario", "Historical-control scenario",
+          c("Compatible", "Observed shift", "Unobserved shift", "Both shifts")),
+        selectInput("cal_scenario", "H0 calibration reference",
+          c("Compatible external controls (reference)"="Compatible",
+            "Current selected shift scenario (oracle)"="current")),
+        sliderInput("x1_shift", "Observed shift: X1 prevalence increase", 0, 0.60, 0.20, 0.05),
+        sliderInput("x2_shift", "Observed shift: X2 mean shift", 0, 2, 0.50, 0.05),
+        sliderInput("unobs", "Unobserved historical logit shift", -1.5, 1.5, 0.50, 0.05),
+        sliderInput("borrow", "Fixed Power Prior discount (a)", 0, 1, 0.50, 0.05),
+        sliderInput("cap", "Maximum propensity-score weight", 2, 20, 10, 1),
+        helpText("Observed shifts alter the historical distribution of measured baseline covariates. The unobserved shift changes the historical outcome logit without changing measured covariates.")
       ),
-      accordion_panel('3. Estimand and inference',
-        selectInput('scale','Marginal effect measure',c('Risk Difference'='RD','Risk Ratio'='RR','Marginal Odds Ratio'='Marginal OR')),
-        selectInput('variance_method','G-computation variance / inference',c('Model-based delta (CPATE)','Stratified bootstrap (MTE)')),
-        helpText('The external Super-Covariate is trained on historical controls only and then applied to RCT participants. It is not the same as a fully specified MAP/Robust-MAP model.')
+      accordion_panel("3. Estimand, methods and inference",
+        selectInput("scale", "Marginal effect measure",
+          c("Risk Difference"="RD", "Risk Ratio"="RR", "Marginal Odds Ratio"="Marginal OR")),
+        selectInput("variance_method", "G-computation variance / inference",
+          c("Model-based delta (CPATE)", "Stratified bootstrap (MTE)")),
+        checkboxInput("do_internal", "Internal covariate-adjusted g-computation", TRUE),
+        checkboxInput("do_external", "External Super-Covariate analysis", TRUE),
+        checkboxInput("do_bayes", "Bayesian borrowing (Fixed Power Prior)", TRUE),
+        checkboxInput("do_tipping", "Optional FPP tipping-point analysis", FALSE),
+        helpText("For faster runs, disable methods not currently needed. Tipping-point analysis is optional and only runs when Bayesian borrowing is enabled.")
       ),
-      accordion_panel('4. Simulation',
-        textInput('ns','RCT sample size per arm','30,60,90,120'),
-        numericInput('nsim','Evaluation Monte-Carlo replicates',200,50,3000,50),
-        numericInput('ncal','Independent H0 calibration replicates',200,50,2000,50),
-        numericInput('bootB','Bootstrap replicates',40,20,300,10),
-        numericInput('alpha','Frequentist two-sided alpha',.05,.001,.20,.005),
-        numericInput('seed','Random seed',20261208,1,1e9,1),
-        actionButton('run','Run simulation',class='btn-primary w-100')
+      accordion_panel("4. Simulation settings",
+        textInput("ns", "RCT sample size per arm", "30,60,90,120"),
+        numericInput("nsim", "Evaluation Monte-Carlo replicates", 200, 20, 3000, 20),
+        numericInput("ncal", "Independent H0 calibration replicates", 100, 30, 2000, 10),
+        numericInput("bootB", "Bootstrap replicates (if selected)", 40, 20, 300, 10),
+        numericInput("alpha", "Two-sided alpha", 0.05, 0.001, 0.20, 0.005),
+        numericInput("seed", "Random seed", 20261208, 1, 1e9, 1)
       )
-    )
+    ),
+    div(class="run-button-wrap",
+        actionButton("run", "Run simulation", class="btn-primary w-100 btn-lg")),
+    tags$style(HTML(".run-button-wrap { position: sticky; bottom: 0; z-index: 100; background: var(--bslib-sidebar-bg, var(--bs-body-bg)); padding: 12px 0 6px 0; margin-top: 8px; border-top: 1px solid var(--bs-border-color); }"))
   ),
   navset_card_tab(
-    nav_panel('Graphical abstract',
-      card(card_header('Simulation architecture'),
+    nav_panel("Overview",
+      card(card_header("Graphical abstract | From data generation to performance assessment"),
         fluidRow(
-          column(4,card(card_header('RCT'),p(strong('Randomized trial')),p('X1 / X2 prognostic; X3 non-prognostic'),p('Treatment effect defined on marginal risk scale'))),
-          column(4,card(card_header('External controls'),p(strong('Historical cohort')),p('Compatible / observed / unobserved / combined shifts'),p('Train prognostic score; estimate source propensity'))),
-          column(4,card(card_header('Analysis'),p(strong('Compare methods')),p('Unadjusted / internal g-computation / external Super-Covariate'),p('PS-weighted FPP + calibrated decision + tipping point')))
+          column(5, card(card_header("1 · Randomized trial"),
+            p(strong("RCT population")),
+            p("X1: binary baseline covariate; X2: continuous baseline covariate."),
+            p("Arm-specific logistic risks use a common calibrated coefficient scale and separate intercepts."),
+            p("Marginal risks μ0 and μ1 are preserved; treatment-effect heterogeneity is allowed."))),
+          column(2, div(style="text-align:center;padding-top:70px;",
+            icon("arrow-right", class="fa-2x"))),
+          column(5, card(card_header("2 · Historical external controls"),
+            p(strong("External-control cohort")),
+            p("Compatible data or measured / unmeasured shifts."),
+            p("Train a control-outcome prognostic score and estimate source propensity weights."),
+            p("Discount weighted historical information using a Fixed Power Prior.")))
         ),
-        p('Precision is summarized using ESSI and ΔCI. Bayesian borrowing is an FPP benchmark; the tipping-point calculation is an FPP analogue and does not invoke the tipmap package.')
+        div(style="text-align:center;padding:8px;", icon("arrow-down", class="fa-2x")),
+        fluidRow(
+          column(4, card(card_header("3 · Analysis methods"),
+            p("Unadjusted comparison"), p("Internal g-computation"), p("External Super-Covariate"), p("Bayesian borrowing benchmark"))),
+          column(4, card(card_header("4 · Inference"),
+            p("Marginal RD, RR or OR"), p("CPATE delta method or MTE bootstrap"), p("Independent H0 calibration for Bayesian decisions"))),
+          column(4, card(card_header("5 · Performance"),
+            p("Power / Type-I error and bias"), p("ESSI and ΔCI"), p("Optional FPP tipping-point sensitivity")))
+        ),
+        p(class="text-muted", "Core DGM follows the illustrative structure-preserving calibration example in Hammerschmied, Stock & Schnürch (2026); the historical-shift scenarios and external-control analyses are additional app extensions.")
       )
     ),
-    nav_panel('Results',
-      layout_columns(
-        card(card_header('Power / Type-I error'),plotOutput('power',height='330px')),
-        card(card_header('Bias'),plotOutput('bias',height='330px')),
-        col_widths=c(7,5)
+    nav_panel("Results",
+      fluidRow(
+        column(7, card(card_header("Power / Type-I error"), plotOutput("power", height="650px"))),
+        column(5,
+          card(card_header("Bias"), plotOutput("bias", height="290px")),
+          card(card_header("ESSI and ΔCI"), plotOutput("precision", height="330px"))
+        )
       ),
-      layout_columns(
-        card(card_header('ESSI and ΔCI'),plotOutput('precision',height='330px')),
-        card(card_header('FPP tipping-point sensitivity'),plotOutput('tipping',height='330px')),
-        col_widths=c(6,6)
-      ),
-      card(card_header('Performance summary'),tableOutput('summary'))
+      card(card_header("Performance summary"), tableOutput("summary")),
+      uiOutput("tipping_text")
     ),
-    nav_panel('Interpretation',uiOutput('interpretation'))
+    nav_panel("Interpretation", uiOutput("interpretation"))
   )
 )
 
-server<-function(input,output,session){
-  result<-eventReactive(input$run,{
-    ns<-sort(unique(suppressWarnings(as.integer(trimws(strsplit(input$ns,',',fixed=TRUE)[[1]])))))
-    validate(need(length(ns)>0&&!anyNA(ns)&&all(ns>=10),'Bitte gültige Fallzahlen (mindestens 10 pro Arm) eingeben.'))
-    validate(need(input$pC+input$rd>0.001&&input$pC+input$rd<.999,'Kontrollrisiko + RD muss zwischen 0 und 1 liegen.'))
-    b<-rep(log(as.numeric(input$prognosis)),2)
-    withProgress(message='Simulation und unabhängige H0-Kalibrierung',value=0,{
-      cal_scenario<-if(input$cal_scenario=='current') input$scenario else 'Compatible'
-      run_simulation(ns,input$nsim,input$ncal,input$pC,input$rd,b[1],b[2],input$pX1,input$pX2,
-        input$scale,input$variance_method,input$bootB,input$alpha,input$borrow,input$scenario,cal_scenario,
-        input$unobs,input$cap,input$seed)
+# -----------------------------------------------------------------------------
+# 6. Server
+# -----------------------------------------------------------------------------
+server <- function(input, output, session) {
+  output$dgm_info <- renderUI({
+    req(input$mu0, input$mu1, input$mps)
+    if (input$mu0 <= 0 || input$mu0 >= 1 || input$mu1 <= 0 || input$mu1 >= 1) return(NULL)
+    pp <- tryCatch(make_dgm_parameters(input$mu0, input$mu1, input$mps, 123), error=function(e) NULL)
+    if (is.null(pp)) return(helpText("The requested MPS could not be calibrated for these marginal risks."))
+    tagList(p(strong(sprintf("Calibrated lambda: %.3f", pp$lambda))),
+      p(sprintf("Achieved control-arm relative MPS: %.3f", pp$mps0)),
+      p(sprintf("Treatment-arm relative MPS: %.3f", pp$mps1)))
+  })
+
+  result <- eventReactive(input$run, {
+    ns <- sort(unique(suppressWarnings(as.integer(trimws(strsplit(input$ns, ",", fixed=TRUE)[[1]])))))
+    validate(need(length(ns)>0 && !anyNA(ns) && all(ns>=10), "Please enter valid sample sizes (at least 10 per arm)."))
+    validate(need(input$mu0>0 && input$mu0<1 && input$mu1>0 && input$mu1<1, "Marginal risks must lie between 0 and 1."))
+    validate(need(input$do_internal || input$do_external || input$do_bayes, "Select at least one analysis method."))
+    validate(need(!input$do_tipping || input$do_bayes, "Tipping-point analysis requires Bayesian borrowing."))
+    withProgress(message="Running simulation", value=0, {
+      run_simulation(ns, input$nsim, input$ncal, input$mu0, input$mu1, input$mps,
+        input$scale, input$variance_method, input$bootB, input$alpha,
+        input$borrow, input$scenario,
+        if (input$cal_scenario == "current") "current" else "Compatible",
+        input$x1_shift, input$x2_shift, input$unobs, input$cap,
+        input$do_internal, input$do_external, input$do_bayes,
+        input$do_tipping, input$seed)
     })
   })
-  dsum<-reactive({req(result());result()$summary})
-  output$power<-renderPlot({d<-dsum();ggplot(d,aes(n,rejection,color=method,group=method))+geom_line()+geom_point()+geom_hline(yintercept=input$alpha,linetype=2)+scale_y_continuous(limits=c(0,1),labels=percent_format())+labs(x='Patients per arm',y='Rejection probability',color=NULL)+theme_minimal()+theme(legend.position='bottom')})
-  output$bias<-renderPlot({d<-dsum();ggplot(d,aes(n,bias,color=method,group=method))+geom_hline(yintercept=0,linetype=2)+geom_line()+geom_point()+labs(x='Patients per arm',y='Monte-Carlo bias',color=NULL)+theme_minimal()+theme(legend.position='bottom')})
-  output$precision<-renderPlot({d<-dsum();dd<-d[d$method%in%c('Internal g-computation','External Super-Covariate'),];d1<-data.frame(n=dd$n,method=dd$method,metric='ESSI',value=dd$ESSI);d2<-data.frame(n=dd$n,method=dd$method,metric='ΔCI',value=dd$Delta_CI);dl<-rbind(d1,d2);ggplot(dl,aes(n,value,color=method,group=method))+geom_hline(yintercept=0,linetype=2)+geom_line()+geom_point()+facet_wrap(~metric,scales='free_y',ncol=2)+scale_y_continuous(labels=percent_format())+labs(x='Patients per arm',y='Relative gain',color=NULL)+theme_minimal()+theme(legend.position='bottom')})
-  output$tipping<-renderPlot({req(result());d<-result()$tipping;ggplot(d,aes(efficacy_min_discount))+geom_histogram(binwidth=.05, boundary=0,na.rm=TRUE)+scale_x_continuous(limits=c(0,1),breaks=seq(0,1,.2))+labs(x='Minimum FPP discount a needed for efficacy decision',y='Number of simulated trials')+theme_minimal()})
-  output$summary<-renderTable({d<-dsum();d<-d[,c('n','method','rejection','bias','rmse','ESSI','Delta_CI','mean_se','mean_ps_ess','efficacy_min_discount','decision_max_discount','calibrated_cutoff','calibrated_cutoff_no_borrow','mcse')];names(d)<-c('n/arm','Method','Rejection','Bias','RMSE','ESSI','ΔCI','Mean SE','Mean PS-ESS','Efficacy TP (min a)','Decision TP (max a)','FPP H0 cutoff','No-borrow H0 cutoff','MCSE');d},digits=3,striped=TRUE,hover=TRUE)
-  output$interpretation<-renderUI({tagList(
-    h4('Estimand and g-computation'),
-    p(if(input$variance_method=='Model-based delta (CPATE)') 'Model-based delta inference conditions on the empirical RCT covariate distribution (CPATE-style).' else 'Stratified bootstrap resamples within randomized arms and incorporates variability in the empirical covariate distribution (MTE-oriented).'),
-    p('RD and RR are collapsible under standard conditions; the marginal OR is not. All adjusted estimates are obtained by standardizing predicted risks under A=0 and A=1, rather than interpreting the conditional logistic treatment coefficient as a marginal effect.'),
-    h4('External Super-Covariate and borrowing'),
-    p('The prognostic model is fitted only in historical controls. Its predicted control risk is then used as a single baseline score in the RCT outcome model. The score may be misspecified or poorly transportable when historical outcome relationships differ.'),
-    p('Historical controls are weighted by inverse odds of source membership to align their measured covariates with current RCT controls. The FPP uses fractional weighted historical counts, discounted by a. Kish ESS is reported as a diagnostic. Weighting cannot remove unobserved outcome shifts.'),
-    h4('ESSI, ΔCI and tipping point'),
-    p(HTML('ESSI = SE(reference)<sup>2</sup> / SE(adjusted)<sup>2</sup> − 1; ΔCI = 1 − SE(adjusted) / SE(reference). Both are computed per replicate against the unadjusted estimator and then averaged.')),
-    p('The FPP efficacy tipping point is the smallest discount a on a 0–1 grid at which the two-sided posterior evidence max{P(pT>pC), P(pT<pC)} crosses the independently calibrated H0 threshold. The decision tipping point is the largest discount retaining that decision. These are FPP-specific sensitivity summaries, not outputs from the Robust-MAP tipmap package.'),
-    p('The H0 cutoff is calibrated independently for each sample size. The calibration reference can be compatible external controls (reference calibration) or the currently selected shift scenario (oracle calibration). The evaluation simulations use the selected scenario. Under RD=0 the rejection probability is an empirical Type-I-error assessment.'),
-    p('Caution: calibration uses a finite Monte-Carlo sample; increase calibration replicates for stable tail quantiles. The app is a simulation prototype and does not implement MAP/Robust MAP, a fully Bayesian covariate-adjusted model, or a formal regulatory analysis.')
-  )})
+  dsum <- reactive({ req(result()); result()$summary })
+
+  output$power <- renderPlot({
+    d <- dsum()
+    ggplot(d, aes(n, rejection, color=method, group=method)) +
+      geom_line(linewidth=0.9) + geom_point(size=2) +
+      geom_hline(yintercept=input$alpha, linetype=2) +
+      scale_y_continuous(limits=c(0,1), labels=percent_format()) +
+      labs(x="Patients per arm", y="Rejection probability", color=NULL) +
+      theme_minimal(base_size=14) + theme(legend.position="bottom")
+  })
+  output$bias <- renderPlot({
+    d <- dsum()
+    ggplot(d, aes(n, bias, color=method, group=method)) +
+      geom_hline(yintercept=0, linetype=2) + geom_line(linewidth=0.8) + geom_point(size=1.8) +
+      labs(x="Patients per arm", y="Monte-Carlo bias", color=NULL) +
+      theme_minimal(base_size=11) + theme(legend.position="bottom", legend.text=element_text(size=8))
+  })
+  output$precision <- renderPlot({
+    d <- dsum()
+    dd <- d[d$method %in% c("Internal g-computation", "External Super-Covariate"), ]
+    validate(need(nrow(dd)>0, "Enable at least one g-computation method to display ESSI / ΔCI."))
+    dl <- rbind(data.frame(n=dd$n, method=dd$method, metric="ESSI", value=dd$ESSI),
+                data.frame(n=dd$n, method=dd$method, metric="ΔCI", value=dd$Delta_CI))
+    ggplot(dl, aes(n, value, color=method, group=method)) +
+      geom_hline(yintercept=0, linetype=2) + geom_line(linewidth=0.8) + geom_point(size=1.8) +
+      facet_wrap(~metric, scales="free_y", ncol=2) + scale_y_continuous(labels=percent_format()) +
+      labs(x="Patients per arm", y="Relative gain", color=NULL) +
+      theme_minimal(base_size=10) + theme(legend.position="bottom", legend.text=element_text(size=7))
+  })
+  output$summary <- renderTable({
+    d <- dsum()[, c("n", "method", "rejection", "bias", "rmse", "ESSI", "Delta_CI", "mean_se", "mean_ps_ess", "mcse")]
+    names(d) <- c("n/arm", "Method", "Power / Type-I error", "Bias", "RMSE", "ESSI", "ΔCI", "Mean SE", "PS-weight ESS", "MCSE")
+    d
+  }, digits=3, striped=TRUE, hover=TRUE)
+
+  output$tipping_text <- renderUI({
+    req(result())
+    if (is.null(result()$tipping_summary)) return(NULL)
+    z <- result()$tipping_summary
+    bits <- paste(sprintf("n=%s: mean minimum discount for efficacy = %s; mean maximum discount retaining the decision = %s",
+      z$n, ifelse(is.na(z$min_discount), "not reached", sprintf("%.2f", z$min_discount)),
+      ifelse(is.na(z$max_discount), "not reached", sprintf("%.2f", z$max_discount))), collapse="; ")
+    card(card_header("Optional FPP tipping-point summary"),
+      p("The tipping-point analysis is an FPP-specific sensitivity analogue, not a Robust-MAP tipmap analysis."),
+      p(bits))
+  })
+
+  output$interpretation <- renderUI({
+    tagList(
+      h4("Data-generating mechanism"),
+      p("The core DGM follows the illustrative structure-preserving calibration example in Hammerschmied, Stock & Schnürch (2026). It uses X1 ~ Bernoulli(0.30), X2 ~ N(0,1), h(X) = (X1, X2, X1·X2²), v_hom = (0.6, 0.4, 0.25) and v_het = (0, −1.1, 0). A common coefficient multiplier is calibrated to the requested control-arm relative MPS; arm-specific intercepts preserve the selected marginal risks."),
+      h4("Estimand and inference"),
+      p(if(input$variance_method == "Model-based delta (CPATE)") "The model-based delta method conditions on the empirical RCT covariate distribution (CPATE-style)." else "The stratified bootstrap resamples RCT participants within randomized arms and incorporates variation in the empirical covariate distribution (MTE-oriented). For the external score analysis, the trained historical score model is held fixed in this bootstrap."),
+      p("RD and RR are collapsible under standard conditions; the marginal OR is non-collapsible. Adjusted effects are obtained by standardizing predicted risks under A=0 and A=1."),
+      h4("External controls and Bayesian borrowing"),
+      p("The external Super-Covariate is a predicted control-outcome risk trained in historical controls only. Historical controls are reweighted toward current RCT controls using inverse odds of source membership. Weighted historical information is discounted by a in a Fixed Power Prior (FPP). The Kish effective sample size is reported as a diagnostic."),
+      p("The Bayesian procedure is a beta-binomial FPP benchmark with a calibrated posterior-evidence threshold. It is not a MAP/Robust-MAP implementation, and it is not the tipmap package."),
+      h4("Precision measures"),
+      p(HTML("ESSI = SE(reference)<sup>2</sup> / SE(adjusted)<sup>2</sup> − 1; ΔCI = 1 − SE(adjusted) / SE(reference). Both are computed per replicate against the unadjusted estimator and averaged.")),
+      h4("List of abbreviations"),
+      tableOutput("abbr_table"),
+      h4("Interpretation cautions"),
+      p("The empirical precision metrics describe finite-sample behavior of the implemented estimators; they are not the asymptotic precision-gain potential itself. The external score bootstrap conditions on the fitted historical score model. The observed-shift scenarios change measured covariate distributions; the unobserved shift cannot be corrected by propensity weighting."),
+      p("The optional tipping-point analysis varies the FPP discount a and identifies where the calibrated posterior decision changes. It is a transparent FPP-specific analogue, not the Robust-MAP-based tipmap procedure.")
+    )
+  })
+  output$abbr_table <- renderTable({
+    data.frame(Abbreviation=c("DGM", "ESSI", "FPP", "MPS", "MTE", "CPATE", "PS", "RD", "RR", "OR", "RCT", "H0"),
+      Meaning=c("Data-generating mechanism", "Effective sample size increase", "Fixed Power Prior", "Marginal prognostic strength", "Marginal treatment effect", "Conditional population average treatment effect", "Propensity score", "Risk difference", "Risk ratio", "Odds ratio", "Randomized controlled trial", "Null hypothesis"))
+  }, striped=TRUE, bordered=FALSE, spacing="s")
 }
 
-shinyApp(ui,server)
+shinyApp(ui, server)
