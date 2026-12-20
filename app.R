@@ -64,12 +64,18 @@ make_dgm_parameters <- function(mu0, mu1, target_mps, seed_ref = 991) {
   calibrate_dgm(mu0, mu1, target_mps, xref)
 }
 
-simulate_rct <- function(n, mu0, mu1, pars) {
+simulate_rct <- function(n, mu0, mu1, pars, null_type = "Weak marginal") {
   x0 <- make_covariates(n)
   x1 <- make_covariates(n)
   h0 <- feature_matrix(x0); h1 <- feature_matrix(x1)
   p0 <- plogis(pars$alpha0 + pars$lambda * as.vector(h0 %*% V_HOM))
-  p1 <- plogis(pars$alpha1 + pars$lambda * as.vector(h1 %*% (V_HOM + V_HET)))
+  if (null_type == "Sharp") {
+    # Sharp null: identical conditional risk function in both randomized arms.
+    p1 <- plogis(pars$alpha0 + pars$lambda * as.vector(h1 %*% V_HOM))
+  } else {
+    # Alternative / weak marginal null: treatment-specific prognostic direction.
+    p1 <- plogis(pars$alpha1 + pars$lambda * as.vector(h1 %*% (V_HOM + V_HET)))
+  }
   d0 <- transform(x0, A = 0, Y = rbinom(n, 1, p0))
   d1 <- transform(x1, A = 1, Y = rbinom(n, 1, p1))
   list(data = rbind(d0, d1), truth = c(RD = mu1 - mu0, RR = mu1 / mu0,
@@ -181,6 +187,16 @@ post_prob_superiority <- function(yT, nT, yC, nC) {
            error = function(e) NA_real_)
 }
 
+# Posterior-mean plug-in estimate on the requested marginal effect scale.
+# The arm-specific risks are posterior means under the Beta(1,1) benchmark.
+posterior_mean_effect <- function(yT, nT, yC, nC, scale,
+                                  hist_y = 0, hist_n = 0, discount = 0) {
+  rT <- (1 + yT) / (2 + nT)
+  rC <- (1 + yC + discount * hist_y) /
+        (2 + nC + discount * hist_n)
+  as.numeric(effect_from_risks(rT, rC, scale))
+}
+
 # -----------------------------------------------------------------------------
 # 3. Analysis of one trial
 # -----------------------------------------------------------------------------
@@ -239,8 +255,12 @@ analyse_trial <- function(rct, hist, scale, variance_method, bootB, alpha,
     p0 <- post_prob_superiority(yT, nT, yC, nC)
     p1 <- post_prob_superiority(yT, nT, yC + borrow * hc["y"], nC + borrow * hc["n"])
     p_nb <- max(p0, 1-p0); p_fpp <- max(p1, 1-p1)
-    out[["Bayesian: no borrowing"]] <- c(prob = p_nb, ess = 0)
-    out[["Bayesian: PS-weighted FPP"]] <- c(prob = p_fpp, ess = ps_ess)
+    e_nb <- posterior_mean_effect(yT, nT, yC, nC, scale)
+    e_fpp <- posterior_mean_effect(yT, nT, yC, nC, scale,
+                                   hist_y = hc["y"], hist_n = hc["n"],
+                                   discount = borrow)
+    out[["Bayesian: no borrowing"]] <- c(prob = p_nb, est = e_nb, se = NA_real_, ess = 0)
+    out[["Bayesian: PS-weighted FPP"]] <- c(prob = p_fpp, est = e_fpp, se = NA_real_, ess = ps_ess)
   }
   list(estimates = out, ps_ess = ps_ess, p_fpp = p_fpp, p_noborrow = p_nb)
 }
@@ -249,17 +269,20 @@ analyse_trial <- function(rct, hist, scale, variance_method, bootB, alpha,
 # posterior-evidence distributions; no frequentist g-computation is fitted.
 calibrate_cutoffs <- function(n, ncal, mu0, pars, scenario, x1_shift,
                               x2_mean_shift, unobs_shift, borrow, cap,
-                              alpha, seed) {
+                              alpha, seed, h0_type = "Weak marginal") {
   set.seed(seed + 100003L + n)
   p_fpp <- p_nb <- rep(NA_real_, ncal)
-  # Genuine H0: preserve the arm-specific prognostic score direction and lambda,
-  # but recalibrate the treatment-arm intercept to the control marginal risk.
-  xref0 <- make_covariates(50000, 0.30, 0, 1)
-  eta1_h0 <- as.vector(feature_matrix(xref0) %*% (V_HOM + V_HET))
+  # Match the evaluation null: weak marginal or sharp conditional null.
   pars_h0 <- pars
-  pars_h0$alpha1 <- calibrate_alpha(eta1_h0, pars$lambda, mu0)
+  if (h0_type == "Weak marginal") {
+    xref0 <- make_covariates(50000, 0.30, 0, 1)
+    eta1_h0 <- as.vector(feature_matrix(xref0) %*% (V_HOM + V_HET))
+    pars_h0$alpha1 <- calibrate_alpha(eta1_h0, pars$lambda, mu0)
+  } else {
+    pars_h0$alpha1 <- pars_h0$alpha0
+  }
   for (i in seq_len(ncal)) {
-    rr <- simulate_rct(n, mu0, mu0, pars_h0)$data
+    rr <- simulate_rct(n, mu0, mu0, pars_h0, null_type = h0_type)$data
     hh <- simulate_external(max(2*n, 100), pars, mu0, scenario,
                             x1_shift, x2_mean_shift, unobs_shift)
     yT <- sum(rr$Y[rr$A == 1]); nT <- sum(rr$A == 1)
@@ -300,7 +323,7 @@ run_simulation <- function(ns, nsim, ncal, mu0, mu1, target_mps, scale,
                            variance_method, bootB, alpha, borrow, scenario,
                            cal_scenario, x1_shift, x2_mean_shift, unobs_shift,
                            cap, do_internal, do_external, do_bayes,
-                           do_tipping, seed) {
+                           do_tipping, seed, h0_type = "Weak marginal") {
   pars <- make_dgm_parameters(mu0, mu1, target_mps, seed + 17)
   set.seed(seed)
   raw_list <- list(); tip_list <- list(); cal_list <- list(); k <- 1
@@ -308,20 +331,26 @@ run_simulation <- function(ns, nsim, ncal, mu0, mu1, target_mps, scale,
     if (do_bayes) {
       cal_use <- if (cal_scenario == "current") scenario else "Compatible"
       cal_list[[as.character(n)]] <- calibrate_cutoffs(n, ncal, mu0, pars,
-        cal_use, x1_shift, x2_mean_shift, unobs_shift, borrow, cap, alpha, seed)
+        cal_use, x1_shift, x2_mean_shift, unobs_shift, borrow, cap, alpha, seed,
+        h0_type = h0_type)
     }
     for (scenario_type in c("H0", "Alternative")) {
       mu1_use <- if (scenario_type == "H0") mu0 else mu1
       pars_use <- pars
       if (scenario_type == "H0") {
-        # Weak marginal H0: retain the arm-specific prognostic score direction
-        # and lambda, but recalibrate alpha1 to give the same marginal risk.
-        xref0 <- make_covariates(50000, 0.30, 0, 1)
-        eta1_h0 <- as.vector(feature_matrix(xref0) %*% (V_HOM + V_HET))
-        pars_use$alpha1 <- calibrate_alpha(eta1_h0, pars$lambda, mu0)
+        if (h0_type == "Weak marginal") {
+          # Preserve treatment-specific prognostic heterogeneity, but calibrate
+          # the treatment intercept to the same marginal risk as the control.
+          xref0 <- make_covariates(50000, 0.30, 0, 1)
+          eta1_h0 <- as.vector(feature_matrix(xref0) %*% (V_HOM + V_HET))
+          pars_use$alpha1 <- calibrate_alpha(eta1_h0, pars$lambda, mu0)
+        } else {
+          pars_use$alpha1 <- pars_use$alpha0
+        }
       }
       for (i in seq_len(nsim)) {
-        rr <- simulate_rct(n, mu0, mu1_use, pars_use)
+        rr <- simulate_rct(n, mu0, mu1_use, pars_use,
+          null_type = if (scenario_type == "H0") h0_type else "Weak marginal")
         hh <- if (do_external || do_bayes) {
           simulate_external(max(2*n, 100), pars, mu0, scenario,
                             x1_shift, x2_mean_shift, unobs_shift)
@@ -337,17 +366,21 @@ run_simulation <- function(ns, nsim, ncal, mu0, mu1, target_mps, scale,
               cal_list[[as.character(n)]]["NoBorrow"] else
               cal_list[[as.character(n)]]["FPP"]
             reject <- is.finite(z["prob"]) && z["prob"] > cut
-            est <- se <- NA_real_
+            est <- as.numeric(z["est"])
+            se <- NA_real_
           } else {
             est <- as.numeric(z["est"]); se <- as.numeric(z["se"])
             null <- if (scale == "RD") 0 else 1
             reject <- is.finite(est) && is.finite(se) && se > 0 &&
               abs((est-null)/se) > qnorm(1-alpha/2)
           }
+          covered <- if (!is_bayes && is.finite(est) && is.finite(se) && se > 0) {
+            as.numeric(abs(est - truth) <= qnorm(1 - alpha/2) * se)
+          } else NA_real_
           raw_list[[k]] <- data.frame(
             scenario = scenario_type, n = n, sim = i, method = m,
             estimate = est, se = se, reject = as.numeric(reject),
-            truth = truth, ps_ess = aa$ps_ess
+            covered = covered, truth = truth, ps_ess = aa$ps_ess
           )
           k <- k + 1
         }
@@ -375,8 +408,8 @@ run_simulation <- function(ns, nsim, ncal, mu0, mu1, target_mps, scale,
         mean_estimate=if(length(ee)) mean(ee) else NA_real_,
         bias=if(length(ee)) mean(ee)-tr else NA_real_,
         rmse=if(length(ee)) sqrt(mean((ee-tr)^2)) else NA_real_,
-        ESSI=safe_mean(d$ESSI), mean_se=safe_mean(d$se),
-        mean_ps_ess=safe_mean(d$ps_ess),
+        ESSI=safe_mean(d$ESSI), coverage=safe_mean(d$covered),
+        mean_se=safe_mean(d$se), mean_ps_ess=safe_mean(d$ps_ess),
         mcse=sqrt(safe_mean(d$reject)*(1-safe_mean(d$reject))/
                     sum(!is.na(d$reject))))
     }))
@@ -394,16 +427,19 @@ run_simulation <- function(ns, nsim, ncal, mu0, mu1, target_mps, scale,
 # 5. User interface
 # -----------------------------------------------------------------------------
 ui <- page_sidebar(
-  title = "Binary endpoints | Covariate adjustment and external borrowing – v10",
+  title = "Binary endpoints | Covariate adjustment and external borrowing – v11",
   sidebar = sidebar(
     width = 390,
     accordion(
-      accordion_panel("1. Data-generating mechanism",
-        numericInput("mu0", "Marginal control outcome risk (μ0)", 0.55, 0.02, 0.98, 0.01),
-        numericInput("mu1", "Marginal treatment outcome risk (μ1)", 0.15, 0.02, 0.98, 0.01),
-        sliderInput("mps", "Target relative MPS in control arm", 0, 0.80, 0.20, 0.01),
-        helpText("Illustrative DGM: X1 ~ Bernoulli(0.30), X2 ~ N(0,1), h(X) = (X1, X2, X1·X2²), v_hom = (0.6, 0.4, 0.25), v_het = (0, −1.1, 0). The target relative MPS sets prognostic strength in the control arm. A common multiplier λ scales the prognostic coefficients; arm-specific intercepts are recalibrated to preserve the selected marginal outcome risks. A larger MPS does not guarantee a larger precision gain for every effect measure."),
-        uiOutput("dgm_info")
+      tags$details(
+        tags$summary("1. Data-generating mechanism"),
+        div(class="p-3",
+          numericInput("mu0", "Marginal control outcome risk (μ0)", 0.55, 0.02, 0.98, 0.01),
+          numericInput("mu1", "Marginal treatment outcome risk (μ1)", 0.15, 0.02, 0.98, 0.01),
+          sliderInput("mps", "Target relative MPS in control arm", 0, 0.80, 0.20, 0.01),
+          helpText("Illustrative DGM: X1 ~ Bernoulli(0.30), X2 ~ N(0,1), h(X) = (X1, X2, X1·X2²), v_hom = (0.6, 0.4, 0.25), v_het = (0, −1.1, 0). The target relative MPS sets prognostic strength in the control arm. A common multiplier λ scales the prognostic coefficients; arm-specific intercepts are recalibrated to preserve the selected marginal outcome risks. A larger MPS does not guarantee a larger precision gain for every effect measure."),
+          uiOutput("dgm_info")
+        )
       ),
       accordion_panel("2. External controls and borrowing",
         selectInput("scenario", "Historical-control scenario",
@@ -431,6 +467,9 @@ ui <- page_sidebar(
         helpText("For faster runs, disable methods not currently needed. Tipping-point analysis is optional and only runs when Bayesian borrowing is enabled.")
       ),
       accordion_panel("4. Simulation settings",
+        selectInput("h0_type", "H0 diagnostic",
+          c("Weak marginal null (retains effect heterogeneity)" = "Weak marginal",
+            "Sharp null (identical conditional risks)" = "Sharp")),
         textInput("ns", "RCT sample size per arm", "30,60,90,120"),
         numericInput("nsim", "Evaluation Monte-Carlo replicates", 200, 20, 3000, 20),
         numericInput("ncal", "Independent H0 calibration replicates", 100, 30, 2000, 10),
@@ -476,11 +515,11 @@ ui <- page_sidebar(
       div(style="height: calc(100vh - 190px); overflow-y: auto; padding-right: 8px;",
         fluidRow(
           column(7,
-            card(card_header("Type-I error under H0"), plotOutput("type1", height="360px")),
-            card(card_header("Power under the selected alternative"), plotOutput("power", height="360px"))
+            card(card_header("Power under the selected alternative"), plotOutput("power", height="360px")),
+            card(card_header("Type-I error under the selected H0"), plotOutput("type1", height="360px"))
           ),
           column(5,
-            card(card_header("Monte Carlo bias of estimated marginal treatment effect"), plotOutput("bias", height="300px")),
+            card(card_header("True vs estimated marginal treatment effect"), plotOutput("effect_compare", height="300px")),
             card(card_header("Effective sample size increase (ESSI)"), plotOutput("precision", height="300px"))
           )
         ),
@@ -530,7 +569,7 @@ server <- function(input, output, session) {
         if (input$cal_scenario == "current") "current" else "Compatible",
         input$x1_shift, input$x2_shift, input$unobs, input$cap,
         input$do_internal, input$do_external, input$do_bayes,
-        input$do_tipping, input$seed)
+        input$do_tipping, input$seed, input$h0_type)
     })
   })
   dsum <- reactive({ req(result()); result()$summary })
@@ -547,12 +586,16 @@ server <- function(input, output, session) {
     d <- d[d$scenario == "H0", , drop=FALSE]
     validate(need(nrow(d)>0, "No H0 evaluation results are available."))
     ggplot(d, aes(n, rejection, color=method, group=method)) +
+      geom_errorbar(aes(ymin=pmax(0, rejection - 1.96*mcse),
+                        ymax=pmin(1, rejection + 1.96*mcse)),
+                    width=3, linewidth=0.45) +
       geom_line(linewidth=0.9) + geom_point(size=2) +
       geom_hline(yintercept=input$alpha, linetype=2) +
       scale_color_manual(values=method_cols, drop=FALSE) +
       scale_y_continuous(limits=c(0,0.20), breaks=seq(0,0.20,0.05),
                          labels=percent_format(accuracy=1)) +
-      labs(x="Patients per arm", y="Type-I error") +
+      labs(x="Patients per arm", y="Type-I error",
+           subtitle="Error bars: approximate 95% Monte Carlo intervals") +
       theme_minimal(base_size=13) + theme(legend.position="none")
   })
   output$power <- renderPlot({
@@ -560,22 +603,28 @@ server <- function(input, output, session) {
     d <- d[d$scenario == "Alternative", , drop=FALSE]
     validate(need(nrow(d)>0, "No alternative-scenario results are available."))
     ggplot(d, aes(n, rejection, color=method, group=method)) +
+      geom_errorbar(aes(ymin=pmax(0, rejection - 1.96*mcse),
+                        ymax=pmin(1, rejection + 1.96*mcse)),
+                    width=3, linewidth=0.45) +
       geom_line(linewidth=0.9) + geom_point(size=2) +
       scale_color_manual(values=method_cols, drop=FALSE) +
       scale_y_continuous(limits=c(0.20,1), breaks=seq(0.20,1,0.20),
                          labels=percent_format(accuracy=1)) +
-      labs(x="Patients per arm", y="Power") +
+      labs(x="Patients per arm", y="Power",
+           subtitle="Error bars: approximate 95% Monte Carlo intervals") +
       theme_minimal(base_size=13) + theme(legend.position="none")
   })
-  output$bias <- renderPlot({
+  output$effect_compare <- renderPlot({
     d <- dsum()
-    d <- d[d$scenario=="Alternative" & is.finite(d$bias), , drop=FALSE]
-    validate(need(nrow(d)>0, "No comparable alternative-scenario point estimates are available."))
-    ggplot(d, aes(n,bias,color=method,group=method)) +
-      geom_hline(yintercept=0,linetype=2) +
+    d <- d[d$scenario=="Alternative" & is.finite(d$mean_estimate), , drop=FALSE]
+    validate(need(nrow(d)>0, "No comparable marginal point estimates are available."))
+    truth <- unique(d$true_effect)
+    ggplot(d, aes(n, mean_estimate, color=method, group=method)) +
+      geom_hline(yintercept=truth[1], linetype=2, linewidth=0.7) +
       geom_line(linewidth=0.8) + geom_point(size=1.8) +
       scale_color_manual(values=method_cols,drop=FALSE) +
-      labs(x="Patients per arm",y="Monte Carlo bias") +
+      labs(x="Patients per arm",y="Mean estimated marginal effect",
+           subtitle=paste0("Dashed line: true DGM effect = ", signif(truth[1], 4))) +
       theme_minimal(base_size=10) + theme(legend.position="none")
   })
   output$precision <- renderPlot({
@@ -606,11 +655,11 @@ server <- function(input, output, session) {
   },height=55)
   output$summary <- renderTable({
     d <- dsum()[,c("scenario","n","method","rejection","true_effect",
-                   "mean_estimate","bias","rmse","ESSI","mean_se",
+                   "mean_estimate","bias","rmse","ESSI","coverage","mean_se",
                    "mean_ps_ess","mcse")]
     names(d) <- c("Scenario","n/arm","Method","Rejection probability",
       "True marginal effect","Mean estimate","MC bias","RMSE","ESSI",
-      "Mean SE","PS-weight ESS","MCSE")
+      "Wald CI coverage","Mean SE","PS-weight ESS","MCSE")
     d
   },digits=3,striped=TRUE,hover=TRUE)
 
@@ -637,16 +686,16 @@ server <- function(input, output, session) {
       p("The external Super-Covariate is a predicted control-outcome risk trained in historical controls only. Historical controls are reweighted toward current RCT controls using inverse odds of source membership. Weighted historical information is discounted by a in a Fixed Power Prior (FPP). The Kish effective sample size is reported as a diagnostic."),
       p("The Bayesian procedure is a beta-binomial FPP benchmark with a calibrated posterior-evidence threshold. It is not a MAP/Robust-MAP implementation, and it is not the tipmap package."),
       h4("Monte Carlo bias and precision"),
-      p("Monte Carlo bias is the average estimated marginal treatment effect minus its true value across simulation replicates: Bias_MC = mean(estimate) − true effect. It concerns the marginal RD, RR or marginal OR, not a regression coefficient. The results table displays the DGM-based true marginal effect and mean estimate explicitly; Bayesian methods are omitted from this bias summary because this implementation does not currently store a directly comparable posterior point estimate. Bias, RMSE and ESSI are summarized for the alternative scenario; the table includes H0 and alternative operating characteristics."),
+      p("The true-vs-estimated plot compares the DGM-based marginal treatment effect with the mean estimated marginal effect across replicates. It includes the frequentist estimators and Bayesian methods. Bayesian point estimates are posterior-mean plug-in contrasts: posterior mean treatment and control risks are transformed to the selected marginal RD, RR or OR. The table additionally reports Monte Carlo bias (mean estimate minus truth), RMSE and empirical Wald-CI coverage for frequentist methods. Bayesian coverage is not shown because posterior credible intervals are not yet implemented. Error bars in the power and Type-I-error plots show approximate 95% Monte Carlo intervals."),
       p(HTML("ESSI = SE(reference)<sup>2</sup> / SE(adjusted)<sup>2</sup> − 1. The unadjusted estimator is the reference (ESSI = 0); ESSI is shown for the unadjusted, internal g-computation and external Super-Covariate frequentist estimators. Bayesian methods are excluded because their posterior uncertainty is not directly comparable to the frequentist standard-error-based ESSI used here.")),
       h4("H0 evaluation, Type-I error and Bayesian calibration"),
-      p("For every sample size, the app runs two independent evaluation scenarios: H0 and the selected alternative. Under H0, mu1 is set equal to mu0 and the treatment-arm intercept is recalibrated so that both arms have the same marginal outcome risk. The H0 plot estimates the Type-I error of every enabled method; the alternative plot estimates power."),
-      p("This is a weak marginal null: the treatment-arm prognostic score direction (including the specified prognostic heterogeneity) is retained, while the marginal risks are made equal. It tests the marginal RD/RR/OR null, not a sharp null asserting identical individual-level outcome probabilities at every covariate profile."),
+      p("For every sample size, the app runs two independent evaluation scenarios: H0 and the selected alternative. The H0 diagnostic can be set to a weak marginal null or a sharp null. The H0 plot estimates the Type-I error of every enabled method; the alternative plot estimates power."),
+      p("Under the weak marginal null, the treatment-arm prognostic score direction (including the specified prognostic heterogeneity) is retained, while the treatment intercept is recalibrated to make the marginal risks equal. Under the sharp null, both arms have the same conditional risk function at every covariate profile. Comparing both diagnostics helps identify whether elevated rejection under H0 is linked to effect heterogeneity / the weak-null variance problem or also occurs under the sharp null."),
       p("Separately, Bayesian posterior-evidence cutoffs are calibrated using an independent H0 simulation set. The calibration reference is either compatible historical controls or the current shift scenario (oracle calibration). Calibration simulations are not reused as the H0 evaluation simulations."),
       h4("List of abbreviations"),
       tableOutput("abbr_table"),
       h4("Interpretation cautions"),
-      p("The empirical ESSI describes finite-sample standard-error precision relative to the unadjusted estimator; it is not the asymptotic precision-gain potential itself. The external score bootstrap conditions on the fitted historical score model. The observed-shift scenarios change measured covariate distributions; the unobserved shift cannot be corrected by propensity weighting."),
+      p("The empirical ESSI describes finite-sample standard-error precision relative to the unadjusted estimator; it is not the asymptotic precision-gain potential itself. The external score bootstrap conditions on the fitted historical score model. The observed-shift scenarios change measured covariate distributions; the unobserved shift cannot be corrected by propensity weighting. The sharp-null / weak-null comparison is a diagnostic, not a proof that a variance estimator is valid; inspect Type-I error together with Monte Carlo error, coverage and convergence."),
       p("The optional tipping-point analysis varies the FPP discount a and identifies where the calibrated posterior decision changes. It is a transparent FPP-specific analogue, not the Robust-MAP-based tipmap procedure.")
     )
   })
@@ -657,4 +706,5 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
 
