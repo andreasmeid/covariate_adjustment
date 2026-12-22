@@ -434,7 +434,7 @@ ui <- page_sidebar(
       tags$details(
         tags$summary("1. Data-generating mechanism"),
         div(class="p-3",
-          numericInput("mu0", "Marginal control outcome risk (μ0)", 0.55, 0.02, 0.98, 0.01),
+          numericInput("mu0", "Marginal control outcome risk (μ0)", 0.40, 0.02, 0.98, 0.01),
           numericInput("mu1", "Marginal treatment outcome risk (μ1)", 0.15, 0.02, 0.98, 0.01),
           sliderInput("mps", "Target relative MPS in control arm", 0, 0.80, 0.20, 0.01),
           helpText("Illustrative DGM: X1 ~ Bernoulli(0.30), X2 ~ N(0,1), h(X) = (X1, X2, X1·X2²), v_hom = (0.6, 0.4, 0.25), v_het = (0, −1.1, 0). The target relative MPS sets prognostic strength in the control arm. A common multiplier λ scales the prognostic coefficients; arm-specific intercepts are recalibrated to preserve the selected marginal outcome risks. A larger MPS does not guarantee a larger precision gain for every effect measure."),
@@ -470,7 +470,7 @@ ui <- page_sidebar(
         selectInput("h0_type", "H0 diagnostic",
           c("Weak marginal null (retains effect heterogeneity)" = "Weak marginal",
             "Sharp null (identical conditional risks)" = "Sharp")),
-        textInput("ns", "RCT sample size per arm", "30,60,90,120"),
+        textInput("ns", "RCT sample size per arm", "60,80,100"),
         numericInput("nsim", "Evaluation Monte-Carlo replicates", 200, 20, 3000, 20),
         numericInput("ncal", "Independent H0 calibration replicates", 100, 30, 2000, 10),
         numericInput("bootB", "Bootstrap replicates (if selected)", 40, 20, 300, 10),
